@@ -195,8 +195,10 @@ Burn this one with fire.
 #### IO Buffers
 
 One thing that keeps coming up is that the engine is completely blindsided when it comes to keeping timing sync.
-It might be possible to mitigate this by giving the engine a concept of IO buffers. An audio module would then register an audio buffer with the engine and ask it to keep it full or consumed (depending on direction).
-When the engine wakes, it can then look at all its audio buffer states and determine how many samples is needs to generate. It can then generate the samples as fast as possible with no blocking, then determine if it needs to sleep. Sleep in this case can be orderly - first dropping global locks and sleeping the audio threads, then sleeping for exactly the right amount of time according to the IO buffer states.
+It might be possible to mitigate this by giving the engine a concept of IO buffers. An audio module would then register an io buffer with the engine and ask it to keep it full or consumed (depending on direction).
+When the engine wakes, it can then look at all its io buffer states and determine how many samples is needs to generate. It can then generate the samples as fast as possible with no blocking, then determine if it needs to sleep. Sleep in this case can be orderly - first dropping global locks and sleeping the audio threads, then sleeping for exactly the right amount of time according to the IO buffer states.
+
+This is speculation at this point, I've no implementation to back this up. It just feels that this change would make it easier to reason about the engine's behaviour.
 
 #### Dependency walking
 
