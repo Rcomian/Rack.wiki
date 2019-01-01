@@ -13,7 +13,7 @@ What are the alternatives and why were they not chosen?
 
 Sleeps kill the rack engine.
 
-This is the general form when having a processor intensive workload. A queue of work is provided and multiple threads take jobs off the queue, sleeping until a job is available. The problem is that the job queue is only 1 sample deep, that means that all modules must have their step method called only once. The time it takes to sleep a thread and wake it again does not work at audio rates of over 44k times a second.
+This is the general form when having a processor intensive workload: A queue of work is provided and multiple threads take jobs off the queue, if the queue is empty they sleep until a job is available. The problem is that the job queue is only 1 sample deep, that means that all modules must have their step method called only once. This means the job queue empties every sample and every thread goes to sleep. Experimentally, the time it takes to sleep a thread and wake it again does not work at audio rates of over 44k times a second.
 
 A sample rate of 44.1khz gives us a maximum budget of 22µs per sample (less if higher sample rates are used). A wake may take from 0.1-30µs depending on cache hits, core migration, etc. Early experiments went with this route and provided worse performance than a single threaded engine.
 
@@ -25,9 +25,11 @@ First, what threshold do we use for starting a new thread? If a patch uses 80% c
 
 Second, how do we measure processor use? Modules do not take the same amount of time to process samples for every call. Many modules batch their work, even in small batches, this means most calls are very fast but some take significant time. Other modules take different amounts of processing depending on the signals going into them or otherwise vary depending on their internal state.
 
-This behaviour means that the engine can't look at the time it takes to produce one sample and make a decision to start or stop a thread - we need to average processor use over time. This introduces the big problem:
+This behaviour means that the engine can't look at the time it takes to produce one sample and make a decision to start or stop a thread, even if we could, starting & waking threads takes significant time. If we're at the start of processing a sample and decide we need more threads, we won't have them available to us by the end of the sample time.
 
-The audio module expands to fill all the processor time. This means that as far as the engine is concerned, it takes on average at least 22µs to produce a sample at 44.1khz regardless of how many modules are in the patch. The engine doesn't know what the audio module is. We can't completely exclude the audio module from our results because: a) there is no identifier to signal which module is the audio module and b) the audio module does need significant processing time of its own.
+We need to average processor use over time. This introduces the big problem:
+
+The audio module expands to fill all the processor time. This means that as far as the engine is concerned, it takes on average at least 22µs to produce a sample at 44.1khz regardless of how many modules are in the patch. The engine doesn't know what the audio module is. We can't completely exclude the audio module from our results because: a) there is no identifier to signal which module is the audio module and b) the audio module needs significant processing time of its own.
 
 #### Alternative 3: Add a thread when stuttering occurs
 
@@ -77,6 +79,9 @@ while (running) {
   signal_thread_complete();
 }
 ```
+https://github.com/Rcomian/Rack/blob/a0df3f3e12c2770b7659abd403bd67e08c4190fb/src/engine.cpp#L92
+
+> Note: we can't use `moduleIndex` alone to determine if the work is complete. This is because the module index is incremented to its final value before setting the stepping value to false. This sets up a race condition with the main thread, which may set the stepping value to true just before we set it to false. If this happens, the next sample is processed without this thread, as we overwrite that true value to false, then spin waiting for it to be true again. We could add an extra increment after we set stepping to false, but then we just obscure what we're trying to say with no real benefits.
 
 This implementation distributes the work using a single shared atomic value. This works because when multiple threads increment an atomic value, each thread receives a unique value & all values are given to the calling threads with no gaps. Only atomics offer this feature without requiring locks.
 
@@ -87,6 +92,8 @@ These threads need some orchestration, which is done by the main engine thread. 
 1. Sets the initial states so that the shared module index points before the first module and the number of completed processors is 0.
 2. Sets each processing thread to "stepping".
 3. Spin wait for the `completedProcessors` atomic to match the number of audio processors we have.
+
+https://github.com/Rcomian/Rack/blob/a0df3f3e12c2770b7659abd403bd67e08c4190fb/src/engine.cpp#L205
 
 Since the main thread has nothing better to do than wait for the other processors to complete, we have a spare thread, so we might as well put it to use processing modules too. We don't need to start spinning looking for `completedProcessors` to complete until we've run the `moduleIndex` off the end of the array, so there's very little wasted work here.
 
@@ -105,7 +112,7 @@ The main weakness here is that the additional threads are busy waiting. This isn
 
 #### Atomic contention
 
-There is also some contention over the atomic `moduleIndex`. Whilst it's lock free, an atomic isn't actually free. The whole CPU is actually locked during each atomic operation (I may be out of date on this). Whilst faster than a lock, this still has implications. When only light modules are used, a lot of the processing time goes into contention in the atomic rather than processing the light modules. However, we are still talking very high processing rates, so it isn't much of an issue.
+There is also some contention over the atomic `moduleIndex`. Whilst it's lock free, an atomic isn't actually free. The whole CPU is actually locked during each atomic operation (I may be out of date on this). Whilst faster than a thread lock, this still has performance implications as all cores need to be synchronised. If we've got multiple CPUs, we potentially have motherboard communications involved too. When only light modules are used, a lot of the processing time goes into contention in the atomic rather than processing the light modules. However, we are still talking very high processing rates, so it isn't much of an issue.
 
 An alternative would be to have each thread know which modules it should process ahead of time by assigning modules to threads. This way, there are no contention issues during the actual module processing and we have only the one call per thread to the `completedThreads` atomic.
 
@@ -149,7 +156,7 @@ However this mutex is only available in c++17 which as I was using this, was not
 
 I didn't want to bring in boost or some random implementation.
 
-This would work with a simple exclusive lock, but would be very inefficient as each worker thread would be randomly blocking each other for no reason, causing the wake-up costs to delay their ability to process the next sample. You also get issues with lock-jamming and are reliant on the internal implementation of the lock's fairness to ensure things work at all.
+This would work with a simple exclusive lock, but would be very inefficient as each worker thread would be randomly blocking each other for no reason, causing the wake-up costs to delay their ability to process the next sample. You also get issues with lock-convoys, starvation and priority inversion and are reliant on the internal implementation of the lock's fairness to ensure things work at all.
 
 #### Send a message to sleep all the threads
 
@@ -195,7 +202,7 @@ When the engine wakes, it can then look at all its audio buffer states and deter
 
 This would be a major change to the engine algorithm. We can determine at any point in time which modules are available to be processed. A module with no wires going into it can be called in a tight loop, optimising cache usage. If a downstream module then has N samples queued for it, we can also call it in a tight loop N times, and so on. The problem with this algorithm is that the available work changes as we proceed through the network. At one time, there might only be one module up for processing, and thus only opportunity for one thread to do any useful work, the others spinning uselessly. At other times, there may be a glut of work encouraging us to spawn more threads. Balancing the thread load here might be possible do to automatically, especially if the engine is in control of the IO buffers and so can tell the state of the system.
 
-The major issue with this algorithm is that work distribution is much more complex than with the simple algorithm we currently have. Thus the overheads would be higher meaning we really need to experiment if it would produce a net positive overall.
+The major issue with this algorithm is that work distribution is much more complex than with the simple algorithm we currently have. Thus the overheads would be higher meaning we really need to experiment if it would produce a net positive overall. This kind of algorithm would be a way we can take advantage of CPU caching.
 
 #### Blocking threads
 
