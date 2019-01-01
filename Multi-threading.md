@@ -41,7 +41,7 @@ Since I couldn't find any other solutions to this problem, I went with asking th
 
 A last decision is where to store this configuration? Should it be stored at all or reset to 1 on every rack load? Reset to 1 on every patch load? Stored as a system setting? Stored as a patch setting? In the end, I chose to store it as a system setting to avoid polluting patches in the wild with random information that isn't used by the mainstream version of rack.
 
-## Distribute the workload
+## Distributing the workload
 
 Now that we know how many threads we're working with, we need to distribute the workload.
 
@@ -99,21 +99,109 @@ There is an advantage to this implementation: When there are no additional worke
 
 ## Weaknesses with this distribution method
 
+#### Busy waits
+
 The main weakness here is that the additional threads are busy waiting. This isn't a huge problem, as they should only be busy waiting while waiting for the other threads to finish their final modules and for the wires to step. But since there's always one module that takes an extraordinary amount of time to process, we end up busy waiting during the engine time sync.
+
+#### Atomic contention
 
 There is also some contention over the atomic `moduleIndex`. Whilst it's lock free, an atomic isn't actually free. The whole CPU is actually locked during each atomic operation (I may be out of date on this). Whilst faster than a lock, this still has implications. When only light modules are used, a lot of the processing time goes into contention in the atomic rather than processing the light modules. However, we are still talking very high processing rates, so it isn't much of an issue.
 
 An alternative would be to have each thread know which modules it should process ahead of time by assigning modules to threads. This way, there are no contention issues during the actual module processing and we have only the one call per thread to the `completedThreads` atomic.
 
-This becomes an impossible problem to solve however, since we can't tell the relative weight of the modules we hold to see if they're balanced - any module at any time could decide to take a long time to process a sample, leaving the following modules in the thread unprocessed when the other threads are spinning uselessly. And there's always one module that takes a long time to process a sample.
+For this to be efficient, each thread needs its module set to be perfectly balanced with the others to avoid them spinning uselessly whilst there's work that could be getting done.
 
-In practice, the atomics contention probably isn't an issue. I have data to show it exists, but only with light modules and processing rates far above what is reasonable for a patch.
+This becomes an impossible problem to solve however, since we can't tell the relative weight of the modules we hold to ahead of time to see if they're balanced - any module at any time could decide to take a long time to process a sample, leaving the following modules in the thread unprocessed when the other threads are spinning uselessly. And there's always one module that takes a long time to process a sample.
 
+In practice, the atomics contention probably isn't an issue. I have data to show it exists, but only with light modules and processing rates far above what is reasonable for a patch. But it's worth noting that with with thousands of light (NOOP) modules, we do get diminishing returns with extra threads due to contention on the atomics.
 
+#### Cache busting
 
+One less thought about problem is the CPU cache. The most efficient way to process a set of N samples is to call the same instance of a module N times in a tight loop, then call the next module N times and so on. This keeps both the the instruction & data cache for the module hot.
 
+The next most efficient method is to call all modules of the same type together in the same thread. If there are many modules of the same type it is still necessary to distribute the workload across threads, but any one thread should group all the modules of the same type together as it iterates through its workload. This keeps the instruction cache hot. 
 
+The least efficient method possible from a caching perspective is to call modules randomly on a thread exactly once and then go and do something else. This is exactly what the current algorithm does, evicting the CPU caches immediately after a module is processed.
 
+I do not have data on the impact of this, but it's a next level optimisation that is available to the rack engine, at least in principle. It's worth considering the impacts of cache busting when considering new processing topologies, together with metrics to determine the size of the problem. Caches will always tend to increase in size, so it's a problem that will tend to get less over time, however, cached vs uncached performance differences are often immense, and when we're squeezing every ounce out of every thread, as we are in rack, it should probably be a consideration. I think it's unlikely that a large patch which requires multiple threads to run will fit the module instruction and data requirements into the L1 caches.
+
+It's true that a large module may not fit into the L1 caches anyway. Such a module will be slower to run than otherwise expected, but it's impact on the engine goes beyond its own performance. Such a module will evict all the contents of the L1 cache every time. If sandwiched between 2 modules of the same type, the other modules instructions will generate a cache miss even when a smaller module placed between them could have fit both module codes into the L1 cache.
+
+https://www.extremetech.com/extreme/188776-how-l1-and-l2-cpu-caches-work-and-why-theyre-an-essential-part-of-modern-chips
+
+https://blogs.msdn.microsoft.com/oldnewthing/20181205-00/?p=100405
+
+## Sleeping the engine
+
+The main engine thread needs to sync with wall time. We need to produce enough samples to keep the audio (or other) buffers full and no more. The audio hardware needs to consume the samples at a predictable rate (and generally will).
+
+This means that our engine is going to spend some time doing nothing. With a single thread of execution, we can just block. This kind of blocking is fine because it only happens when there's nothing to do *by definition*. There is a wake-up cost but it's amortised across all the samples that are processed until the next blocking operation.
+
+With multiple threads we could also block too. The difficulty is that we need to communicate this blocking operation to these threads.
+
+Blocking in vcvrack is not done by the engine, but by the audio module. This makes it impossible for the engine to reason about its workload or plan resource allocation. The main engine may block whilst holding locks in the rest of the system and it doesn't get the opportunity to drop them.
+
+#### Single engine mutex
+
+In this implementation, each thread tries to lock a shared single mutex during their busy loop. Most of the time they will be successful and so have to unlock it again. The audio engine can then lock the mutex to cause all the other threads to sleep. This might be reasonably efficient with a shared lock implementation: https://en.cppreference.com/w/cpp/thread/shared_mutex
+
+However this mutex is only available in c++17 which as I was using this, was not immediately available. (how was this not a feature in c++11?).
+
+I didn't want to bring in boost or some random implementation.
+
+This would work with a simple exclusive lock, but would be very inefficient as each worker thread would be randomly blocking each other for no reason, causing the wake-up costs to delay their ability to process the next sample. You also get issues with lock-jamming and are reliant on the internal implementation of the lock's fairness to ensure things work at all.
+
+#### Send a message to sleep all the threads
+
+The audio threads could spin waiting for a message to go to sleep. The problem is that the audio module as implemented doesn't actually know if it needs to sleep or not until it does. So the message needs to be sent every time the audio module *might* sleep. This puts all the spinning threads to sleep immediately, causing them to pay the wake up cost every sample - we're back to our lock per sample situation which is worse than single threaded.
+
+#### Individual thread locks
+
+The solution currently used is that each thread has its own mutex which it locks and unlocks repeatedly when spinning. Since no other threads are normally locking this mutex, the operation is relatively cheap and doesn't cause the thread to be rescheduled. It could be made marginally cheaper by only locking every N iterations around the loop, but I couldn't decide on a sensible value for N.
+
+When the audio module hits an area where it *might* sleep, it first calls `engineSleep()`. This code locks all the audio thread mutexes in the engine. It then calls `engineWake()` once the lock has passed. This still has the potential to artificially block any spinning processing threads but it only happens once (or twice) per sample so is less likely than having all the threads lock the same mutex during their spin. There are other mitigations we can make if it becomes an issue.
+
+With the audio processing threads sleeping when the audio module does, we reduce the wasted overhead of the spinlocks. The overhead is now just the time between the first thread finishing its workload and the last thread finishing its workload. And the difference between these times is at most one module (and not the audio module) - if there was another module to process, we'd go and process it rather than spin.
+
+## Final optimisations
+
+There are 2 final optimisations added to the engine, and to be honest they're probably not worth it, given the extra complexity they add. They should be removed, but they're demonstrating interesting issues.
+
+#### Reversed processing order
+
+The first is a change to the module processing order. The worst case scenario is to have a heavy module processed last. If we've got 2 threads processing 50 modules, one of which is heavy, we can run through 49 modules very quickly, then 1 thread spins uselessly while the other churns through the heavy module. The best case would be to process the heavy module first, that way, the other thread can churn through all the light modules whilst the heavy module is being worked on. This minimises the wasted spin time. If we can find a way to process heavy modules first, we win.
+
+The engine as it currently is cannot allocate a reasonable weight to the modules to process them in any order, certainly not on a sample/sample basis. We might be able to use the CPU meter features to do this, but currently this isn't done.
+So the engine can't tell what a heavy module is, but a user *might*. However, a user can't put a module on the start of the processing list, which is what they need to do. But they can put it on the end of the list - by duplicating and rewiring the module, then deleting the original. So if we process the list in reverse order, we give the user the option to dig themselves out of a hole by duplicating and rewiring a heavy module. They don't need to know why this hack works, it just becomes an extra option.
+
+It's not a great feature, I'll admit, but the underlying problem of module processing order is real.
+
+#### Grouping modules
+
+To reduce contention on the atomic, I've tried grouping the modules so that a thread has to increment the central counter a few times less on each run. This was more a proof of concept and I have no numbers to back up this optimisation in the real world. I made a marginal difference in artificial benchmarks and was probably still not worth it given the complexity it adds to the engine.
+It has a significant downside in that by grouping heavy modules together in a group tied to a thread, we're unable to use any threads that come free to help out in processing them. This may lead to additional useless spinning and pressures the engine to use smaller groups to minimise this, which reduces the benefit got from incrementing the atomic less often.
+
+Burn this one with fire.
+
+## Future tech
+
+#### IO Buffers
+
+One thing that keeps coming up is that the engine is completely blindsided when it comes to keeping timing sync.
+It might be possible to mitigate this by giving the engine a concept of IO buffers. An audio module would then register an audio buffer with the engine and ask it to keep it full or consumed (depending on direction).
+When the engine wakes, it can then look at all its audio buffer states and determine how many samples is needs to generate. It can then generate the samples as fast as possible with no blocking, then determine if it needs to sleep. Sleep in this case can be orderly - first dropping global locks and sleeping the audio threads, then sleeping for exactly the right amount of time according to the IO buffer states.
+
+#### Dependency walking
+
+This would be a major change to the engine algorithm. We can determine at any point in time which modules are available to be processed. A module with no wires going into it can be called in a tight loop, optimising cache usage. If a downstream module then has N samples queued for it, we can also call it in a tight loop N times, and so on. The problem with this algorithm is that the available work changes as we proceed through the network. At one time, there might only be one module up for processing, and thus only opportunity for one thread to do any useful work, the others spinning uselessly. At other times, there may be a glut of work encouraging us to spawn more threads. Balancing the thread load here might be possible do to automatically, especially if the engine is in control of the IO buffers and so can tell the state of the system.
+
+The major issue with this algorithm is that work distribution is much more complex than with the simple algorithm we currently have. Thus the overheads would be higher meaning we really need to experiment if it would produce a net positive overall.
+
+#### Blocking threads
+
+Spinning threads is an ugly and wasteful solution to the synchronisation problem. If we can find a lock that is light weight enough to run at audio rates while still providing most or all of the additional processing time that we get with an extra thread, it would definitely be worth putting this in place.
+
+Given that the multithreaded engine is fairly stable now, it might be worth trying a new solution with standard mutexes to see what happens.
 
 
 
